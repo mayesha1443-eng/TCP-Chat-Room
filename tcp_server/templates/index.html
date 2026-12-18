@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TCP Chat Room</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #0f172a; color: #e2e8f0; display: flex; justify-content: center; height: 100vh; }
+    .app { width: 100%; max-width: 720px; display: flex; flex-direction: column; height: 100vh; padding: 16px; }
+    .card { background: #1e293b; border-radius: 10px; padding: 20px; margin: auto; width: 100%; max-width: 380px; }
+    .card h2 { margin-top: 0; }
+    input, button { width: 100%; padding: 10px 12px; margin-top: 10px; border-radius: 6px; border: 1px solid #334155; font-size: 14px; }
+    input { background: #0f172a; color: #f8fafc; }
+    button { background: #2563eb; color: #fff; border: none; font-weight: 600; cursor: pointer; }
+    button.secondary { background: #334155; }
+    .header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 10px; border-bottom: 1px solid #334155; }
+    .status { font-size: 13px; color: #94a3b8; }
+    .status.online { color: #4ade80; }
+    #messages { flex: 1; overflow-y: auto; padding: 12px 0; display: flex; flex-direction: column; gap: 6px; }
+    .msg { background: #1e293b; padding: 8px 12px; border-radius: 6px; white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
+    .msg.sys { color: #94a3b8; font-style: italic; }
+    .composer { display: flex; gap: 8px; padding-top: 10px; border-top: 1px solid #334155; }
+    .composer input { margin-top: 0; flex: 1; }
+    .composer button { margin-top: 0; width: auto; padding: 10px 20px; }
+    .err { color: #f87171; font-size: 13px; margin-top: 8px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div id="authView" class="card">
+      <h2>TCP Chat Login</h2>
+      <input id="usernameInput" placeholder="Username" autocomplete="off" />
+      <input id="passwordInput" type="password" placeholder="Password" />
+      <button onclick="authenticate('login')">Log In</button>
+      <button class="secondary" onclick="authenticate('register')">Create Account</button>
+      <div id="authError" class="err"></div>
+    </div>
+
+    <div id="chatView" class="hidden" style="display:flex; flex-direction:column; height:100%;">
+      <div class="header">
+        <div>
+          <strong id="userBadge"></strong>
+          <div id="statusText" class="status">Connecting...</div>
+        </div>
+        <button class="secondary" style="width:auto; margin:0;" onclick="logout()">Logout</button>
+      </div>
+      <div id="messages"></div>
+      <form class="composer" onsubmit="sendMessage(event)">
+        <input id="msgInput" placeholder="Type a message, @user msg, or /help..." autocomplete="off" />
+        <button type="submit">Send</button>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    const API_URL = "http://127.0.0.1:8000";
+    const WS_URL = "ws://127.0.0.1:8765";
+
+    let token = localStorage.getItem("chat_token") || "";
+    let currentUser = localStorage.getItem("chat_user") || "";
+    let ws = null;
+    let reconnectTimer = null;
+    let intentionalClose = false;
+
+    function addLine(text, isSystem = false) {
+      const box = document.getElementById("messages");
+      const div = document.createElement("div");
+      div.className = "msg" + (isSystem ? " sys" : "");
+      div.textContent = text;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function setStatus(text, online = false) {
+      const el = document.getElementById("statusText");
+      el.textContent = text;
+      el.className = "status" + (online ? " online" : "");
+    }
+
+    async function authenticate(mode) {
+      const username = document.getElementById("usernameInput").value.trim();
+      const password = document.getElementById("passwordInput").value;
+      const errEl = document.getElementById("authError");
+      errEl.textContent = "";
+
+      try {
+        const res = await fetch(`${API_URL}/api/${mode}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          errEl.textContent = data.error || "Authentication failed";
+          return;
+        }
+        token = data.token;
+        currentUser = data.user.username;
+        localStorage.setItem("chat_token", token);
+        localStorage.setItem("chat_user", currentUser);
+        enterChat();
+      } catch {
+        errEl.textContent = "Cannot reach Flask API on port 8000.";
+      }
+    }
+
+    function enterChat() {
+      document.getElementById("authView").classList.add("hidden");
+      document.getElementById("chatView").classList.remove("hidden");
+      document.getElementById("userBadge").textContent = `@${currentUser}`;
+      intentionalClose = false;
+      connectWebSocket();
+    }
+
+    function connectWebSocket() {
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      setStatus("Connecting to gateway...");
+      ws = new WebSocket(`${WS_URL}?token=${encodeURIComponent(token)}`);
+
+      ws.onopen = () => {
+        setStatus("Connected (Real-time)", true);
+      };
+
+      ws.onmessage = (event) => {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "text") {
+          addLine(msg.text);
+        } else if (msg.type === "system") {
+          addLine(msg.text, true);
+        } else if (msg.type === "error") {
+          addLine(`[Error] ${msg.text}`, true);
+          if (msg.text.toLowerCase().includes("unauthorized")) {
+            logout();
+          }
+        }
+      };
+
+      ws.onclose = () => {
+        setStatus("Disconnected", false);
+        if (!intentionalClose && token) {
+          setStatus("Reconnecting in 2s...", false);
+          clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(connectWebSocket, 2000);
+        }
+      };
+    }
+
+    function sendMessage(e) {
+      e.preventDefault();
+      const input = document.getElementById("msgInput");
+      const text = input.value.trim();
+      if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+      ws.send(JSON.stringify({ type: "chat", text }));
+      addLine(`[You]: ${text}`);
+      input.value = "";
+    }
+
+    function logout() {
+      intentionalClose = true;
+      clearTimeout(reconnectTimer);
+      localStorage.removeItem("chat_token");
+      localStorage.removeItem("chat_user");
+      token = "";
+      if (ws) ws.close();
+      document.getElementById("messages").innerHTML = "";
+      document.getElementById("chatView").classList.add("hidden");
+      document.getElementById("authView").classList.remove("hidden");
+    }
+
+    if (token && currentUser) {
+      enterChat();
+    }
+  </script>
+</body>
+</html>
